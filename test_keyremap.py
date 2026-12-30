@@ -24,6 +24,19 @@ class KeyMappingTests(unittest.TestCase):
         self.assertEqual(keyremap.KEY_CODES["F10"], 0x79)
         self.assertEqual(keyremap.KEY_CODES["ENTER"], 0x0D)
 
+    def test_key_choices(self):
+        choices = keyremap.key_choices()
+        self.assertIn("F10", choices)
+        self.assertIn("2", choices)
+        self.assertNotIn("RETURN", choices)
+        self.assertEqual(len(choices), len(set(choices)))
+
+    def test_mapping_arguments(self):
+        self.assertEqual(
+            keyremap.mapping_arguments({"F10": "2", "F9": "ENTER"}),
+            ["--map", "F10=2", "--map", "F9=ENTER"],
+        )
+
     def test_load_json_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mappings.json"

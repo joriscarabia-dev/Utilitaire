@@ -2,6 +2,7 @@ import argparse
 import ctypes
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 LLKHF_INJECTED = 0x10
+INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 
 KEY_CODES = {chr(code): code for code in range(ord("A"), ord("Z") + 1)}
@@ -83,6 +85,43 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_uint16),
+        ("wScan", ctypes.c_uint16),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_uint32),
+        ("wParamL", ctypes.c_uint16),
+        ("wParamH", ctypes.c_uint16),
+    ]
+
+
+class INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("data", INPUT_UNION)]
+
+
 def normalize_key(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError("Une touche doit être une chaîne non vide.")
@@ -93,6 +132,10 @@ def normalize_key(value):
     if key not in KEY_CODES:
         raise ValueError(f"Touche inconnue : {value}")
     return key
+
+
+def key_choices():
+    return [key for key in KEY_CODES if key not in {"RETURN", "ESCAPE"}]
 
 
 def parse_mapping(spec):
@@ -128,15 +171,52 @@ def load_mappings(config_path=None, specs=None):
     return mappings
 
 
+def mapping_arguments(mappings):
+    arguments = []
+    for source, target in mappings.items():
+        arguments.extend(["--map", f"{source}={target}"])
+    return arguments
+
+
+def is_admin():
+    if os.name != "nt":
+        return False
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.IsUserAnAdmin.restype = ctypes.c_int
+    return bool(shell32.IsUserAnAdmin())
+
+
+def relaunch_as_admin(arguments):
+    if os.name != "nt":
+        raise RuntimeError("La relance administrateur nécessite Windows.")
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.ShellExecuteW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_int,
+    ]
+    shell32.ShellExecuteW.restype = ctypes.c_size_t
+    script = str(Path(__file__).resolve())
+    parameters = subprocess.list2cmdline([script, *arguments])
+    result = shell32.ShellExecuteW(None, "runas", sys.executable, parameters, None, 1)
+    if result <= 32:
+        raise RuntimeError(f"Windows a refusé la relance administrateur (code {result}).")
+
+
 class KeyRemapper:
-    def __init__(self, mappings):
+    def __init__(self, mappings, on_error=None):
         if os.name != "nt":
             raise RuntimeError("Le remappage clavier nécessite Windows.")
         self.mappings = dict(mappings)
         self._vk_mappings = {
             KEY_CODES[source]: KEY_CODES[target] for source, target in self.mappings.items()
         }
+        self._on_error = on_error
         self._hook = None
+        self._running = False
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         callback_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
@@ -160,13 +240,12 @@ class KeyRemapper:
             ctypes.c_size_t,
         ]
         self._user32.CallNextHookEx.restype = ctypes.c_ssize_t
-        self._user32.keybd_event.argtypes = [
-            ctypes.c_uint8,
-            ctypes.c_uint8,
-            ctypes.c_uint32,
-            ctypes.c_size_t,
+        self._user32.SendInput.argtypes = [
+            ctypes.c_uint,
+            ctypes.POINTER(INPUT),
+            ctypes.c_int,
         ]
-        self._user32.keybd_event.restype = None
+        self._user32.SendInput.restype = ctypes.c_uint
         self._user32.PeekMessageW.argtypes = [
             ctypes.POINTER(MSG),
             ctypes.c_void_p,
@@ -182,6 +261,12 @@ class KeyRemapper:
         self._kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
         self._kernel32.GetModuleHandleW.restype = ctypes.c_void_p
 
+    def _report_error(self, message):
+        if self._on_error:
+            self._on_error(message)
+        else:
+            print(message, file=sys.stderr)
+
     def _hook_callback(self, n_code, w_param, l_param):
         try:
             if n_code == HC_ACTION:
@@ -194,14 +279,26 @@ class KeyRemapper:
                     return 1
             return self._user32.CallNextHookEx(self._hook, n_code, w_param, l_param)
         except Exception as exc:
-            print(f"Erreur de remappage : {exc}", file=sys.stderr)
+            self._report_error(f"Erreur de remappage : {exc}")
             return self._user32.CallNextHookEx(self._hook, n_code, w_param, l_param)
 
     def _send_key(self, virtual_key, key_up):
-        flags = KEYEVENTF_KEYUP if key_up else 0
-        self._user32.keybd_event(virtual_key, 0, flags, 0)
+        input_event = INPUT()
+        input_event.type = INPUT_KEYBOARD
+        input_event.data.ki = KEYBDINPUT(
+            wVk=virtual_key,
+            wScan=0,
+            dwFlags=KEYEVENTF_KEYUP if key_up else 0,
+            time=0,
+            dwExtraInfo=0,
+        )
+        sent = self._user32.SendInput(1, ctypes.byref(input_event), ctypes.sizeof(INPUT))
+        if sent != 1:
+            raise ctypes.WinError(ctypes.get_last_error())
 
-    def _install(self):
+    def install(self):
+        if self._hook:
+            return
         module = self._kernel32.GetModuleHandleW(None)
         self._hook = self._user32.SetWindowsHookExW(
             WH_KEYBOARD_LL, self._callback, module, 0
@@ -211,7 +308,7 @@ class KeyRemapper:
 
     def _message_loop(self):
         message = MSG()
-        while True:
+        while self._running:
             while self._user32.PeekMessageW(
                 ctypes.byref(message), None, 0, 0, PM_REMOVE
             ):
@@ -222,11 +319,16 @@ class KeyRemapper:
             time.sleep(0.01)
 
     def run(self):
-        self._install()
+        self.install()
+        self._running = True
         try:
             self._message_loop()
         finally:
+            self._running = False
             self.close()
+
+    def stop(self):
+        self._running = False
 
     def close(self):
         if self._hook:
@@ -234,9 +336,175 @@ class KeyRemapper:
             self._hook = None
 
 
+class KeyRemapGUI:
+    def __init__(self, tk, ttk, messagebox, mappings):
+        self.tk = tk
+        self.ttk = ttk
+        self.messagebox = messagebox
+        self.mappings = dict(mappings)
+        self.remapper = None
+        self.root = tk.Tk()
+        self.root.title("KeyRemap")
+        self.root.geometry("560x430")
+        self.root.minsize(520, 380)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.status_text = tk.StringVar()
+        self.source_var = tk.StringVar(value="F10")
+        self.target_var = tk.StringVar(value="2")
+        self._build()
+        self._refresh_mappings()
+        if is_admin():
+            self.status_text.set("Prêt — administrateur actif.")
+        else:
+            self.status_text.set(
+                "Prêt — utilise « Relancer en administrateur » si nécessaire."
+            )
+
+    def _build(self):
+        container = self.ttk.Frame(self.root, padding=12)
+        container.pack(fill="both", expand=True)
+        container.columnconfigure(0, weight=1)
+        self.ttk.Label(container, text="Touche initiale").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.source_box = self.ttk.Combobox(
+            container, textvariable=self.source_var, values=key_choices()
+        )
+        self.source_box.grid(row=1, column=0, sticky="ew", pady=(2, 8))
+        self.ttk.Label(container, text="Touche finale").grid(
+            row=2, column=0, sticky="w"
+        )
+        self.target_box = self.ttk.Combobox(
+            container, textvariable=self.target_var, values=key_choices()
+        )
+        self.target_box.grid(row=3, column=0, sticky="ew", pady=(2, 8))
+        self.ttk.Button(
+            container, text="Ajouter la correspondance", command=self.add_mapping
+        ).grid(row=4, column=0, sticky="ew", pady=(0, 10))
+        self.mapping_tree = self.ttk.Treeview(
+            container, columns=("source", "target"), show="headings", height=8
+        )
+        self.mapping_tree.heading("source", text="Touche initiale")
+        self.mapping_tree.heading("target", text="Touche finale")
+        self.mapping_tree.column("source", width=220, anchor="center")
+        self.mapping_tree.column("target", width=220, anchor="center")
+        self.mapping_tree.grid(row=5, column=0, sticky="nsew")
+        container.rowconfigure(5, weight=1)
+        buttons = self.ttk.Frame(container)
+        buttons.grid(row=6, column=0, sticky="ew", pady=(10, 4))
+        self.ttk.Button(
+            buttons, text="Supprimer", command=self.remove_mapping
+        ).pack(side="left")
+        self.ttk.Button(buttons, text="Démarrer", command=self.start).pack(
+            side="left", padx=(8, 0)
+        )
+        self.ttk.Button(buttons, text="Arrêter", command=self.stop).pack(
+            side="left", padx=(8, 0)
+        )
+        self.ttk.Button(
+            buttons, text="Relancer en administrateur", command=self.relaunch_admin
+        ).pack(side="left", padx=(8, 0))
+        self.ttk.Label(
+            container, textvariable=self.status_text, wraplength=520
+        ).grid(row=7, column=0, sticky="w", pady=(6, 0))
+
+    def _refresh_mappings(self):
+        children = self.mapping_tree.get_children()
+        if children:
+            self.mapping_tree.delete(*children)
+        for source, target in self.mappings.items():
+            self.mapping_tree.insert("", "end", iid=source, values=(source, target))
+
+    def add_mapping(self):
+        try:
+            source = normalize_key(self.source_var.get())
+            target = normalize_key(self.target_var.get())
+            if source == target:
+                raise ValueError("Choisis deux touches différentes.")
+        except ValueError as exc:
+            self.messagebox.showerror("Correspondance invalide", str(exc))
+            return
+        self.mappings[source] = target
+        self._refresh_mappings()
+
+    def remove_mapping(self):
+        selection = self.mapping_tree.selection()
+        if not selection:
+            return
+        for source in selection:
+            self.mappings.pop(source, None)
+        self._refresh_mappings()
+
+    def start(self):
+        if self.remapper:
+            return
+        if not self.mappings:
+            self.messagebox.showerror(
+                "Aucune correspondance", "Ajoute au moins une correspondance."
+            )
+            return
+        try:
+            remapper = KeyRemapper(self.mappings, on_error=self._on_remap_error)
+            remapper.install()
+        except (OSError, RuntimeError) as exc:
+            self.messagebox.showerror(
+                "Impossible de démarrer",
+                f"{exc}\n\nEssaie « Relancer en administrateur ».",
+            )
+            return
+        self.remapper = remapper
+        self.status_text.set("Remappage actif.")
+
+    def stop(self):
+        if self.remapper:
+            self.remapper.close()
+            self.remapper = None
+        self.status_text.set("Remappage arrêté.")
+
+    def _on_remap_error(self, message):
+        self.status_text.set(message)
+
+    def relaunch_admin(self):
+        if is_admin():
+            self.messagebox.showinfo(
+                "Administrateur", "Le programme est déjà administrateur."
+            )
+            return
+        arguments = mapping_arguments(self.mappings)
+        self.stop()
+        try:
+            relaunch_as_admin(arguments)
+        except (OSError, RuntimeError) as exc:
+            self.messagebox.showerror("Administrateur", str(exc))
+            return
+        self.root.destroy()
+
+    def close(self):
+        self.stop()
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+def run_gui(mappings):
+    if os.name != "nt":
+        raise RuntimeError("L’interface graphique nécessite Windows.")
+    try:
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+    except ImportError as exc:
+        raise RuntimeError(
+            "Tkinter est requis. Réinstalle Python en cochant l’option tkinter."
+        ) from exc
+    app = KeyRemapGUI(tk, ttk, messagebox, mappings)
+    app.run()
+
+
 def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(
-        description="Remappe des touches sous Windows. Exemple : F10=é(2)."
+        description="Remappe des touches sous Windows avec une interface graphique."
     )
     parser.add_argument("--config", help="Fichier JSON contenant les correspondances.")
     parser.add_argument(
@@ -247,21 +515,42 @@ def main(argv=None):
         metavar="SOURCE=CIBLE",
         help="Ajoute une correspondance, par exemple F10=2.",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--cli",
+        action="store_true",
+        help="Lance le mode terminal au lieu de l’interface graphique.",
+    )
+    parser.add_argument(
+        "--elevate",
+        action="store_true",
+        help="Relance le programme avec les droits administrateur.",
+    )
+    args = parser.parse_args(arguments)
     try:
         mappings = load_mappings(args.config, args.specs)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if os.name != "nt":
         parser.error("Ce logiciel doit être lancé sous Windows.")
+    if args.elevate and not is_admin():
+        try:
+            relaunch_as_admin(arguments)
+        except (OSError, RuntimeError) as exc:
+            parser.exit(1, f"Erreur : {exc}\n")
+        return 0
     try:
-        remapper = KeyRemapper(mappings)
-        print(
-            "Remappage actif : "
-            + ", ".join(f"{source} → {target}" for source, target in mappings.items())
-            + " | Ctrl+C pour arrêter."
-        )
-        remapper.run()
+        if args.cli:
+            remapper = KeyRemapper(mappings)
+            print(
+                "Remappage actif : "
+                + ", ".join(
+                    f"{source} → {target}" for source, target in mappings.items()
+                )
+                + " | Ctrl+C pour arrêter."
+            )
+            remapper.run()
+        else:
+            run_gui(mappings)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError) as exc:
