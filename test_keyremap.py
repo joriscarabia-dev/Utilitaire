@@ -63,6 +63,58 @@ class KeyMappingTests(unittest.TestCase):
             [("unicode", "é"), ("vk", 0x0D)],
         )
 
+    def test_text_mode_preserves_arbitrary_text(self):
+        text = " Bonjour, à tous ! "
+        self.assertEqual(
+            keyremap.parse_mapping(f"F10={text}", input_mode="text"),
+            ("F10", text),
+        )
+        self.assertEqual(
+            keyremap.load_mappings(specs=[f"F10={text}"], input_mode="text"),
+            {"F10": text},
+        )
+
+    def test_text_mode_accepts_unknown_words(self):
+        self.assertEqual(
+            keyremap.parse_mapping("F10=NOT_A_KEY", input_mode="text"),
+            ("F10", "NOT_A_KEY"),
+        )
+
+    def test_text_to_keystrokes_exact(self):
+        self.assertEqual(
+            keyremap.text_to_keystrokes(" A,B "),
+            [
+                ("unicode", " "),
+                ("unicode", "A"),
+                ("unicode", ","),
+                ("unicode", "B"),
+                ("unicode", " "),
+            ],
+        )
+
+    def test_text_to_keystrokes_newline(self):
+        self.assertEqual(
+            keyremap.text_to_keystrokes("a\nb"),
+            [("unicode", "a"), ("vk", 0x0D), ("unicode", "b")],
+        )
+
+    def test_text_to_keystrokes_emoji(self):
+        result = keyremap.text_to_keystrokes("😀")
+        self.assertEqual(len(result), 2)
+        self.assertTrue(
+            all(kind == "unicode" and isinstance(value, int) for kind, value in result)
+        )
+
+    def test_text_mode_rejects_empty_text(self):
+        with self.assertRaises(ValueError):
+            keyremap.parse_mapping("F10=", input_mode="text")
+
+    def test_mapping_arguments_with_mode(self):
+        self.assertEqual(
+            keyremap.mapping_arguments({"F10": "é"}, input_mode="text"),
+            ["--map", "F10=é", "--mode", "text"],
+        )
+
     def test_mapping_arguments(self):
         self.assertEqual(
             keyremap.mapping_arguments({"F10": "2", "F9": "ENTER"}),

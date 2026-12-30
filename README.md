@@ -1,8 +1,6 @@
 # KeyRemap
 
-Application Windows autonome pour remapper le clavier avec une interface graphique. Elle utilise Python et tkinter, sans dépendance externe.
-
-Exemple : choisir `F10` comme touche initiale et `é` comme touche finale envoie directement le caractère `é`.
+Application Windows autonome avec deux modes d’envoi : **Texte libre** et **Touches**. Elle utilise Python et tkinter, sans dépendance externe.
 
 ## Lancer l’application
 
@@ -14,87 +12,73 @@ Exemple : choisir `F10` comme touche initiale et `é` comme touche finale envoie
 python keyremap.py
 ```
 
-La fenêtre KeyRemap s’ouvre. Sans autre argument, la correspondance `F10 → é` est présente.
+La fenêtre KeyRemap s’ouvre en mode **Texte libre** par défaut.
 
-## Choisir les touches
+## Envoyer du texte libre
 
-1. Dans **Touche initiale**, choisis ou saisis la touche à remapper, par exemple `F10`.
-2. Dans **Touches finales**, saisis `é`, `2`, `U+00E9` ou une séquence comme `é, ENTER`.
-3. Règle la **latence entre chaque touche** en millisecondes. Elle est appliquée entre les touches d’une séquence ; `0` désactive le délai.
-4. Clique sur **Ajouter la correspondance**.
-5. Répète pour ajouter plusieurs correspondances.
-6. Clique sur **Démarrer**. Le statut doit indiquer `Remappage actif.`
-7. Clique sur **Arrêter** pour désactiver le remappage.
+1. Laisse le mode **Texte libre** sélectionné.
+2. Choisis la **touche initiale**, par exemple `F10`.
+3. Dans le champ de texte, saisis exactement ce que tu veux envoyer.
+4. Règle la **latence entre chaque envoi** en millisecondes si nécessaire.
+5. Clique sur **Ajouter la correspondance**, puis sur **Démarrer**.
 
-Sélectionne une ligne et clique sur **Supprimer** pour retirer une correspondance.
+Tout le texte est recopié : espaces au début et à la fin, accents, ponctuation, virgules et majuscules sont conservés. Les mots qui ne sont pas des touches ne provoquent plus d’erreur.
 
-Les caractères accentués comme `é` sont envoyés directement. Tu peux aussi utiliser leur code Unicode, par exemple `U+00E9`. Sur un clavier AZERTY, `2` produit également `é`.
+Exemple en ligne de commande :
+
+```bat
+python keyremap.py --map "F10= Bonjour, à tous ! " --latency 50
+```
+
+Les guillemets préservent les espaces au début et à la fin du texte.
+
+## Mode Touches
+
+Sélectionne **Touches** pour envoyer de vraies touches :
+
+- `é`, `2` ou `U+00E9` ;
+- une séquence comme `é, ENTER` ;
+- les touches de la liste : `F1` à `F24`, lettres, chiffres, flèches, etc.
+
+Dans ce mode, les mots inconnus restent signalés comme invalides.
 
 ## Maintenir une touche appuyée
 
-Coche **Maintenir les touches finales appuyées** puis règle la **durée de maintien** en millisecondes :
+Disponible uniquement en mode **Touches**. Coche **Maintenir les touches finales appuyées** puis règle la durée :
 
-- `0` : la touche reste appuyée jusqu’à **Arrêter** ou la fermeture de l’application.
+- `0` : la touche reste appuyée jusqu’à **Arrêter** ou la fermeture.
 - Une valeur supérieure à `0` : la touche est relâchée automatiquement après cette durée.
 
-Toutes les touches encore maintenues sont relâchées à l’arrêt pour éviter une touche coincée.
-
-Exemples en ligne de commande :
-
-```bat
-python keyremap.py --map "F10=é" --hold --hold-duration 0
-python keyremap.py --map "F10=é" --hold --hold-duration 500
-```
+Les touches encore maintenues sont relâchées à l’arrêt pour éviter une touche coincée.
 
 ## Droits administrateur
 
-Si le remappage ne fonctionne pas dans une application lancée en administrateur, clique sur **Relancer en administrateur** dans la fenêtre et accepte la demande Windows. Les correspondances, la latence et les options de maintien sont conservées lors de la relance.
+Si l’envoi ne fonctionne pas dans une application lancée en administrateur, clique sur **Relancer en administrateur** et accepte la demande Windows. Le mode, les correspondances, la latence et les options de maintien sont conservés.
 
-Tu peux aussi ouvrir le terminal en administrateur avant de lancer :
-
-```bat
-python keyremap.py
-```
-
-Ou demander directement l’élévation :
+Tu peux aussi demander directement l’élévation :
 
 ```bat
 python keyremap.py --elevate
 ```
 
-## Correspondances et latence au lancement
+## Fichier de configuration
 
-Envoyer `é` puis `ENTER` avec 100 ms entre les deux :
-
-```bat
-python keyremap.py --map "F10=é, ENTER" --latency 100
-```
-
-Définir plusieurs correspondances :
-
-```bat
-python keyremap.py --map F10=é --map F9=ENTER
-```
-
-L’ancien exemple `F10=é(2)` reste accepté et équivaut à `F10=2`.
-
-Créer `mappings.json` :
+En mode texte :
 
 ```json
 {
   "F10": "é",
-  "F9": "é, ENTER",
-  "F8": "SPACE"
+  "F9": "Bonjour, à tous !"
 }
 ```
 
-Puis lancer :
+Lancer :
 
 ```bat
-python keyremap.py --config mappings.json --latency 100
+python keyremap.py --config mappings.json --mode text --latency 50
 ```
 
-Les options `--map` s’ajoutent au fichier et remplacent une correspondance du même nom.
+En mode touches, utilise `--mode keys` et des valeurs comme `é`, `2` ou `é, ENTER`.
 
 ## Mode terminal
 
@@ -106,20 +90,10 @@ python keyremap.py --cli
 
 Appuyer sur `Ctrl+C` pour arrêter.
 
-## Touches prises en charge
-
-- Lettres `A` à `Z` et chiffres `0` à `9`.
-- Touches de fonction `F1` à `F24`.
-- `ENTER`, `ESC`, `TAB`, `SPACE`, `BACKSPACE`, `DELETE`, `INSERT`.
-- `HOME`, `END`, `PAGEUP`, `PAGEDOWN`, `UP`, `DOWN`, `LEFT`, `RIGHT`.
-- `LSHIFT`, `RSHIFT`, `LCTRL`, `RCTRL`, `LALT`, `RALT`, `LWIN`, `RWIN`.
-- Caractères Unicode comme `é`, ou codes `U+00E9`.
-- Les noms commençant par `VK_` sont acceptés, par exemple `VK_F10`.
-
 ## Tests
 
 ```bat
 python -m unittest -v
 ```
 
-Les tests de configuration fonctionnent sur tous les systèmes. L’interface, les caractères Unicode et le hook clavier doivent être testés sous Windows.
+Les tests vérifient notamment la conservation exacte du texte arbitraire, les caractères Unicode et les trois comportements de relâchement. L’interface et l’envoi clavier doivent être testés sous Windows.
