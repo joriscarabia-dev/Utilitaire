@@ -201,6 +201,16 @@ def normalize_latency(value):
     return latency
 
 
+def normalize_hold_duration(value):
+    try:
+        duration = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("La durée de maintien doit être un nombre de millisecondes.") from exc
+    if duration < 0 or duration > 3600000:
+        raise ValueError("La durée de maintien doit être comprise entre 0 et 3600000 ms.")
+    return duration
+
+
 def parse_mapping(spec):
     if "=" not in spec:
         raise ValueError(f"Correspondance invalide : {spec}. Utilise SOURCE=CIBLE.")
@@ -234,12 +244,16 @@ def load_mappings(config_path=None, specs=None):
     return mappings
 
 
-def mapping_arguments(mappings, latency_ms=None):
+def mapping_arguments(mappings, latency_ms=None, hold=False, hold_duration=None):
     arguments = []
     for source, target in mappings.items():
         arguments.extend(["--map", f"{source}={target}"])
     if latency_ms is not None:
         arguments.extend(["--latency", str(latency_ms)])
+    if hold:
+        arguments.append("--hold")
+    if hold_duration is not None:
+        arguments.extend(["--hold-duration", str(hold_duration)])
     return arguments
 
 
@@ -272,11 +286,15 @@ def relaunch_as_admin(arguments):
 
 
 class KeyRemapper:
-    def __init__(self, mappings, latency_ms=0, on_error=None):
+    def __init__(
+        self, mappings, latency_ms=0, hold=False, hold_duration=0, on_error=None
+    ):
         if os.name != "nt":
             raise RuntimeError("Le remappage clavier nécessite Windows.")
         self.mappings = dict(mappings)
         self.latency_ms = normalize_latency(latency_ms)
+        self.hold = bool(hold)
+        self.hold_duration = normalize_hold_duration(hold_duration)
         self._vk_mappings = {
             KEY_CODES[source]: target_to_keystrokes(target)
             for source, target in self.mappings.items()
@@ -383,28 +401,46 @@ class KeyRemapper:
             raise ctypes.WinError(ctypes.get_last_error())
 
     def _process_queue(self):
-        while True:
-            try:
-                item = self._queue.get(timeout=0.1)
-            except queue.Empty:
-                if self._stop_event.is_set():
-                    return
-                continue
-            try:
-                if item is None or self._stop_event.is_set():
-                    return
-                for index, (kind, value) in enumerate(item):
+        held = []
+        try:
+            while True:
+                try:
+                    item = self._queue.get(timeout=0.1)
+                except queue.Empty:
                     if self._stop_event.is_set():
                         return
-                    if index and self.latency_ms:
-                        if self._stop_event.wait(self.latency_ms / 1000):
+                    continue
+                try:
+                    if item is None or self._stop_event.is_set():
+                        return
+                    for index, (kind, value) in enumerate(item):
+                        if self._stop_event.is_set():
                             return
-                    self._send_key(kind, value, False)
+                        if index and self.latency_ms:
+                            if self._stop_event.wait(self.latency_ms / 1000):
+                                return
+                        self._send_key(kind, value, False)
+                        key = (kind, value)
+                        if key not in held:
+                            held.append(key)
+                        if not self.hold:
+                            self._send_key(kind, value, True)
+                            held.remove(key)
+                        elif self.hold_duration:
+                            if self._stop_event.wait(self.hold_duration / 1000):
+                                return
+                            self._send_key(kind, value, True)
+                            held.remove(key)
+                except Exception as exc:
+                    self._report_error(f"Erreur pendant l’envoi : {exc}")
+                finally:
+                    self._queue.task_done()
+        finally:
+            for kind, value in reversed(held):
+                try:
                     self._send_key(kind, value, True)
-            except Exception as exc:
-                self._report_error(f"Erreur pendant l’envoi : {exc}")
-            finally:
-                self._queue.task_done()
+                except Exception as exc:
+                    self._report_error(f"Erreur pendant le relâchement : {exc}")
 
     def install(self):
         if self._hook:
@@ -458,7 +494,9 @@ class KeyRemapper:
 
 
 class KeyRemapGUI:
-    def __init__(self, tk, ttk, messagebox, mappings, latency_ms=0):
+    def __init__(
+        self, tk, ttk, messagebox, mappings, latency_ms=0, hold=False, hold_duration=0
+    ):
         self.tk = tk
         self.ttk = ttk
         self.messagebox = messagebox
@@ -467,13 +505,15 @@ class KeyRemapGUI:
         self.events = queue.Queue()
         self.root = tk.Tk()
         self.root.title("KeyRemap")
-        self.root.geometry("600x500")
-        self.root.minsize(560, 440)
+        self.root.geometry("600x600")
+        self.root.minsize(560, 540)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.status_text = tk.StringVar()
         self.source_var = tk.StringVar(value="F10")
         self.target_var = tk.StringVar(value="é")
         self.latency_var = tk.StringVar(value=str(latency_ms))
+        self.hold_var = tk.BooleanVar(value=hold)
+        self.hold_duration_var = tk.StringVar(value=str(hold_duration))
         self._build()
         self._refresh_mappings()
         self.root.after(100, self._poll_events)
@@ -513,20 +553,41 @@ class KeyRemapGUI:
             textvariable=self.latency_var,
         )
         self.latency_box.grid(row=5, column=0, sticky="ew", pady=(2, 8))
+        self.ttk.Checkbutton(
+            container,
+            text="Maintenir les touches finales appuyées",
+            variable=self.hold_var,
+        ).grid(row=6, column=0, sticky="w", pady=(0, 4))
+        hold_duration_frame = self.ttk.Frame(container)
+        hold_duration_frame.grid(row=7, column=0, sticky="ew", pady=(0, 8))
+        self.ttk.Label(
+            hold_duration_frame, text="Durée de maintien (ms) :"
+        ).pack(side="left")
+        self.ttk.Spinbox(
+            hold_duration_frame,
+            from_=0,
+            to=3600000,
+            increment=100,
+            textvariable=self.hold_duration_var,
+            width=10,
+        ).pack(side="left", padx=(6, 0))
+        self.ttk.Label(hold_duration_frame, text="(0 = infini)").pack(
+            side="left", padx=(6, 0)
+        )
         self.ttk.Button(
             container, text="Ajouter la correspondance", command=self.add_mapping
-        ).grid(row=6, column=0, sticky="ew", pady=(0, 10))
+        ).grid(row=8, column=0, sticky="ew", pady=(0, 10))
         self.mapping_tree = self.ttk.Treeview(
-            container, columns=("source", "target"), show="headings", height=7
+            container, columns=("source", "target"), show="headings", height=6
         )
         self.mapping_tree.heading("source", text="Touche initiale")
         self.mapping_tree.heading("target", text="Touches finales")
         self.mapping_tree.column("source", width=180, anchor="center")
         self.mapping_tree.column("target", width=330, anchor="center")
-        self.mapping_tree.grid(row=7, column=0, sticky="nsew")
-        container.rowconfigure(7, weight=1)
+        self.mapping_tree.grid(row=9, column=0, sticky="nsew")
+        container.rowconfigure(9, weight=1)
         buttons = self.ttk.Frame(container)
-        buttons.grid(row=8, column=0, sticky="ew", pady=(10, 4))
+        buttons.grid(row=10, column=0, sticky="ew", pady=(10, 4))
         self.ttk.Button(
             buttons, text="Supprimer", command=self.remove_mapping
         ).pack(side="left")
@@ -541,7 +602,7 @@ class KeyRemapGUI:
         ).pack(side="left", padx=(8, 0))
         self.ttk.Label(
             container, textvariable=self.status_text, wraplength=560
-        ).grid(row=9, column=0, sticky="w", pady=(6, 0))
+        ).grid(row=11, column=0, sticky="w", pady=(6, 0))
 
     def _refresh_mappings(self):
         children = self.mapping_tree.get_children()
@@ -592,13 +653,20 @@ class KeyRemapGUI:
             return
         try:
             latency_ms = normalize_latency(self.latency_var.get())
+            hold_duration = normalize_hold_duration(self.hold_duration_var.get())
+        except ValueError as exc:
+            self.messagebox.showerror("Paramètres invalides", str(exc))
+            return
+        try:
             remapper = KeyRemapper(
                 self.mappings,
                 latency_ms=latency_ms,
+                hold=self.hold_var.get(),
+                hold_duration=hold_duration,
                 on_error=self._on_remap_error,
             )
             remapper.install()
-        except (OSError, RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError) as exc:
             self.messagebox.showerror(
                 "Impossible de démarrer",
                 f"{exc}\n\nEssaie « Relancer en administrateur ».",
@@ -624,10 +692,16 @@ class KeyRemapGUI:
             return
         try:
             latency_ms = normalize_latency(self.latency_var.get())
+            hold_duration = normalize_hold_duration(self.hold_duration_var.get())
         except ValueError as exc:
-            self.messagebox.showerror("Latence invalide", str(exc))
+            self.messagebox.showerror("Paramètres invalides", str(exc))
             return
-        arguments = mapping_arguments(self.mappings, latency_ms)
+        arguments = mapping_arguments(
+            self.mappings,
+            latency_ms,
+            hold=self.hold_var.get(),
+            hold_duration=hold_duration,
+        )
         self.stop()
         try:
             relaunch_as_admin(arguments)
@@ -644,7 +718,7 @@ class KeyRemapGUI:
         self.root.mainloop()
 
 
-def run_gui(mappings, latency_ms=0):
+def run_gui(mappings, latency_ms=0, hold=False, hold_duration=0):
     if os.name != "nt":
         raise RuntimeError("L’interface graphique nécessite Windows.")
     try:
@@ -654,7 +728,9 @@ def run_gui(mappings, latency_ms=0):
         raise RuntimeError(
             "Tkinter est requis. Réinstalle Python en cochant l’option tkinter."
         ) from exc
-    app = KeyRemapGUI(tk, ttk, messagebox, mappings, latency_ms)
+    app = KeyRemapGUI(
+        tk, ttk, messagebox, mappings, latency_ms, hold, hold_duration
+    )
     app.run()
 
 
@@ -679,6 +755,17 @@ def main(argv=None):
         help="Latence entre chaque touche d’une séquence, de 0 à 60000 ms.",
     )
     parser.add_argument(
+        "--hold",
+        action="store_true",
+        help="Maintenir les touches finales appuyées après leur envoi.",
+    )
+    parser.add_argument(
+        "--hold-duration",
+        default="0",
+        metavar="MS",
+        help="Durée de maintien en millisecondes ; 0 signifie infini.",
+    )
+    parser.add_argument(
         "--cli",
         action="store_true",
         help="Lance le mode terminal au lieu de l’interface graphique.",
@@ -692,6 +779,7 @@ def main(argv=None):
     try:
         mappings = load_mappings(args.config, args.specs)
         latency_ms = normalize_latency(args.latency)
+        hold_duration = normalize_hold_duration(args.hold_duration)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if os.name != "nt":
@@ -704,7 +792,12 @@ def main(argv=None):
         return 0
     try:
         if args.cli:
-            remapper = KeyRemapper(mappings, latency_ms=latency_ms)
+            remapper = KeyRemapper(
+                mappings,
+                latency_ms=latency_ms,
+                hold=args.hold,
+                hold_duration=hold_duration,
+            )
             print(
                 "Remappage actif : "
                 + ", ".join(
@@ -714,7 +807,7 @@ def main(argv=None):
             )
             remapper.run()
         else:
-            run_gui(mappings, latency_ms)
+            run_gui(mappings, latency_ms, args.hold, hold_duration)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError) as exc:

@@ -30,9 +30,25 @@ Sélectionne une ligne et clique sur **Supprimer** pour retirer une correspondan
 
 Les caractères accentués comme `é` sont envoyés directement. Tu peux aussi utiliser leur code Unicode, par exemple `U+00E9`. Sur un clavier AZERTY, `2` produit également `é`.
 
+## Maintenir une touche appuyée
+
+Coche **Maintenir les touches finales appuyées** puis règle la **durée de maintien** en millisecondes :
+
+- `0` : la touche reste appuyée jusqu’à **Arrêter** ou la fermeture de l’application.
+- Une valeur supérieure à `0` : la touche est relâchée automatiquement après cette durée.
+
+Toutes les touches encore maintenues sont relâchées à l’arrêt pour éviter une touche coincée.
+
+Exemples en ligne de commande :
+
+```bat
+python keyremap.py --map "F10=é" --hold --hold-duration 0
+python keyremap.py --map "F10=é" --hold --hold-duration 500
+```
+
 ## Droits administrateur
 
-Si le remappage ne fonctionne pas dans une application lancée en administrateur, clique sur **Relancer en administrateur** dans la fenêtre et accepte la demande Windows. Les correspondances et la latence sont conservées lors de la relance.
+Si le remappage ne fonctionne pas dans une application lancée en administrateur, clique sur **Relancer en administrateur** dans la fenêtre et accepte la demande Windows. Les correspondances, la latence et les options de maintien sont conservées lors de la relance.
 
 Tu peux aussi ouvrir le terminal en administrateur avant de lancer :
 

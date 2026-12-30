@@ -1,7 +1,11 @@
 import json
+import queue
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import keyremap
 
@@ -81,6 +85,30 @@ class KeyMappingTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 keyremap.normalize_latency(value)
 
+    def test_mapping_arguments_with_hold(self):
+        self.assertEqual(
+            keyremap.mapping_arguments({"F10": "é"}, 100, True, 0),
+            [
+                "--map",
+                "F10=é",
+                "--latency",
+                "100",
+                "--hold",
+                "--hold-duration",
+                "0",
+            ],
+        )
+
+    def test_normalize_hold_duration(self):
+        self.assertEqual(keyremap.normalize_hold_duration("0"), 0)
+        self.assertEqual(keyremap.normalize_hold_duration("500"), 500)
+        self.assertEqual(keyremap.normalize_hold_duration(3600000), 3600000)
+
+    def test_invalid_hold_duration(self):
+        for value in ("-1", "3600001", "abc", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                keyremap.normalize_hold_duration(value)
+
     def test_load_json_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mappings.json"
@@ -132,6 +160,58 @@ class KeyMappingTests(unittest.TestCase):
             path.write_text("[]", encoding="utf-8")
             with self.assertRaises(ValueError):
                 keyremap.load_mappings(config_path=path)
+
+
+class KeyRemapperQueueTests(unittest.TestCase):
+    def make_remapper(self, hold, hold_duration):
+        remapper = keyremap.KeyRemapper.__new__(keyremap.KeyRemapper)
+        remapper.latency_ms = 0
+        remapper.hold = hold
+        remapper.hold_duration = hold_duration
+        remapper._queue = queue.Queue()
+        remapper._stop_event = threading.Event()
+        remapper._send_key = Mock()
+        remapper._report_error = Mock()
+        return remapper
+
+    def test_release_immediately(self):
+        remapper = self.make_remapper(hold=False, hold_duration=0)
+        remapper._queue.put([("unicode", "é")])
+        remapper._queue.put(None)
+        remapper._process_queue()
+        self.assertEqual(
+            remapper._send_key.call_args_list,
+            [call("unicode", "é", False), call("unicode", "é", True)],
+        )
+
+    def test_release_after_duration(self):
+        remapper = self.make_remapper(hold=True, hold_duration=1)
+        remapper._queue.put([("unicode", "é")])
+        remapper._queue.put(None)
+        remapper._process_queue()
+        self.assertEqual(
+            remapper._send_key.call_args_list,
+            [call("unicode", "é", False), call("unicode", "é", True)],
+        )
+
+    def test_infinite_hold_releases_on_stop(self):
+        remapper = self.make_remapper(hold=True, hold_duration=0)
+        thread = threading.Thread(target=remapper._process_queue, daemon=True)
+        thread.start()
+        remapper._queue.put([("unicode", "é")])
+        deadline = time.time() + 1
+        while remapper._send_key.call_count == 0 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(remapper._send_key.call_count, 1)
+        remapper._send_key.assert_called_once_with("unicode", "é", False)
+        remapper._stop_event.set()
+        remapper._queue.put(None)
+        thread.join(timeout=1)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(
+            remapper._send_key.call_args_list,
+            [call("unicode", "é", False), call("unicode", "é", True)],
+        )
 
 
 if __name__ == "__main__":
