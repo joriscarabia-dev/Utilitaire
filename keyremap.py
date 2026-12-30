@@ -2,8 +2,11 @@ import argparse
 import ctypes
 import json
 import os
+import queue
+import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +21,7 @@ WM_SYSKEYUP = 0x0105
 LLKHF_INJECTED = 0x10
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 
 KEY_CODES = {chr(code): code for code in range(ord("A"), ord("Z") + 1)}
 KEY_CODES.update({str(digit): 0x30 + digit for digit in range(10)})
@@ -124,13 +128,15 @@ class INPUT(ctypes.Structure):
 
 def normalize_key(value):
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("Une touche doit être une chaîne non vide.")
+        raise ValueError("La touche initiale est vide.")
     key = value.strip().upper()
     key = KEY_ALIASES.get(key, key)
     if key.startswith("VK_"):
         key = key[3:]
     if key not in KEY_CODES:
-        raise ValueError(f"Touche inconnue : {value}")
+        raise ValueError(
+            f"« {value} » n’est pas une touche initiale reconnue. Choisis une touche de la liste."
+        )
     return key
 
 
@@ -138,12 +144,69 @@ def key_choices():
     return [key for key in KEY_CODES if key not in {"RETURN", "ESCAPE"}]
 
 
+def parse_target_item(value):
+    item = value.strip()
+    if not item:
+        raise ValueError("La séquence de touches finales contient un élément vide.")
+    upper = item.upper()
+    upper = KEY_ALIASES.get(upper, upper)
+    if upper.startswith("VK_"):
+        upper = upper[3:]
+    if upper in KEY_CODES:
+        return upper, "vk", KEY_CODES[upper]
+    if upper.startswith("U+"):
+        hexadecimal = upper[2:]
+        valid = len(hexadecimal) in (4, 5, 6) and all(
+            character in "0123456789ABCDEF" for character in hexadecimal
+        )
+        if valid:
+            codepoint = int(hexadecimal, 16)
+            if codepoint <= 0xFFFF:
+                character = chr(codepoint)
+                return f"U+{codepoint:04X}", "unicode", character
+        raise ValueError(
+            f"Code Unicode invalide : {item}. Utilise par exemple U+00E9 pour é."
+        )
+    if len(item) == 1:
+        if ord(item) > 0xFFFF:
+            raise ValueError("Les caractères au-delà de U+FFFF ne sont pas pris en charge.")
+        return item, "unicode", item
+    raise ValueError(
+        f"« {item} » n’est pas reconnu. Choisis une touche de la liste, un caractère comme é, ou U+00E9."
+    )
+
+
+def parse_target_sequence(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("La séquence de touches finales est vide.")
+    items = [item.strip() for item in re.split(r"[,;]", value)]
+    return [parse_target_item(item) for item in items]
+
+
+def normalize_target_sequence(value):
+    return ", ".join(item[0] for item in parse_target_sequence(value))
+
+
+def target_to_keystrokes(value):
+    return [(item[1], item[2]) for item in parse_target_sequence(value)]
+
+
+def normalize_latency(value):
+    try:
+        latency = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("La latence doit être un nombre de millisecondes.") from exc
+    if latency < 0 or latency > 60000:
+        raise ValueError("La latence doit être comprise entre 0 et 60000 ms.")
+    return latency
+
+
 def parse_mapping(spec):
     if "=" not in spec:
         raise ValueError(f"Correspondance invalide : {spec}. Utilise SOURCE=CIBLE.")
     source, target = spec.split("=", 1)
     source = normalize_key(source)
-    target = normalize_key(target)
+    target = normalize_target_sequence(target)
     if source == target:
         raise ValueError(f"La touche source et la touche cible sont identiques : {source}")
     return source, target
@@ -157,7 +220,7 @@ def load_mappings(config_path=None, specs=None):
             raise ValueError("Le fichier de configuration doit contenir un objet JSON.")
         for source, target in data.items():
             source = normalize_key(source)
-            target = normalize_key(target)
+            target = normalize_target_sequence(target)
             if source == target:
                 raise ValueError(f"La touche source et la touche cible sont identiques : {source}")
             mappings[source] = target
@@ -165,16 +228,18 @@ def load_mappings(config_path=None, specs=None):
         source, target = parse_mapping(spec)
         mappings[source] = target
     if not mappings and not config_path and not specs:
-        mappings["F10"] = "2"
+        mappings["F10"] = "é"
     if not mappings:
         raise ValueError("Aucune correspondance configurée.")
     return mappings
 
 
-def mapping_arguments(mappings):
+def mapping_arguments(mappings, latency_ms=None):
     arguments = []
     for source, target in mappings.items():
         arguments.extend(["--map", f"{source}={target}"])
+    if latency_ms is not None:
+        arguments.extend(["--latency", str(latency_ms)])
     return arguments
 
 
@@ -207,16 +272,22 @@ def relaunch_as_admin(arguments):
 
 
 class KeyRemapper:
-    def __init__(self, mappings, on_error=None):
+    def __init__(self, mappings, latency_ms=0, on_error=None):
         if os.name != "nt":
             raise RuntimeError("Le remappage clavier nécessite Windows.")
         self.mappings = dict(mappings)
+        self.latency_ms = normalize_latency(latency_ms)
         self._vk_mappings = {
-            KEY_CODES[source]: KEY_CODES[target] for source, target in self.mappings.items()
+            KEY_CODES[source]: target_to_keystrokes(target)
+            for source, target in self.mappings.items()
         }
         self._on_error = on_error
         self._hook = None
         self._running = False
+        self._pressed = set()
+        self._queue = queue.Queue()
+        self._stop_event = threading.Event()
+        self._worker = None
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         callback_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
@@ -274,27 +345,66 @@ class KeyRemapper:
                 is_injected = bool(info.flags & LLKHF_INJECTED)
                 is_key_event = w_param in (WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP)
                 if not is_injected and is_key_event and info.vkCode in self._vk_mappings:
-                    key_up = w_param in (WM_KEYUP, WM_SYSKEYUP)
-                    self._send_key(self._vk_mappings[info.vkCode], key_up)
+                    if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        if info.vkCode not in self._pressed:
+                            self._pressed.add(info.vkCode)
+                            self._queue.put(self._vk_mappings[info.vkCode])
+                    else:
+                        self._pressed.discard(info.vkCode)
                     return 1
             return self._user32.CallNextHookEx(self._hook, n_code, w_param, l_param)
         except Exception as exc:
             self._report_error(f"Erreur de remappage : {exc}")
             return self._user32.CallNextHookEx(self._hook, n_code, w_param, l_param)
 
-    def _send_key(self, virtual_key, key_up):
+    def _send_key(self, kind, value, key_up):
         input_event = INPUT()
         input_event.type = INPUT_KEYBOARD
-        input_event.data.ki = KEYBDINPUT(
-            wVk=virtual_key,
-            wScan=0,
-            dwFlags=KEYEVENTF_KEYUP if key_up else 0,
-            time=0,
-            dwExtraInfo=0,
-        )
+        flags = KEYEVENTF_KEYUP if key_up else 0
+        if kind == "vk":
+            key_data = KEYBDINPUT(
+                wVk=value,
+                wScan=0,
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=0,
+            )
+        else:
+            key_data = KEYBDINPUT(
+                wVk=0,
+                wScan=ord(value),
+                dwFlags=flags | KEYEVENTF_UNICODE,
+                time=0,
+                dwExtraInfo=0,
+            )
+        input_event.data.ki = key_data
         sent = self._user32.SendInput(1, ctypes.byref(input_event), ctypes.sizeof(INPUT))
         if sent != 1:
             raise ctypes.WinError(ctypes.get_last_error())
+
+    def _process_queue(self):
+        while True:
+            try:
+                item = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                if self._stop_event.is_set():
+                    return
+                continue
+            try:
+                if item is None or self._stop_event.is_set():
+                    return
+                for index, (kind, value) in enumerate(item):
+                    if self._stop_event.is_set():
+                        return
+                    if index and self.latency_ms:
+                        if self._stop_event.wait(self.latency_ms / 1000):
+                            return
+                    self._send_key(kind, value, False)
+                    self._send_key(kind, value, True)
+            except Exception as exc:
+                self._report_error(f"Erreur pendant l’envoi : {exc}")
+            finally:
+                self._queue.task_done()
 
     def install(self):
         if self._hook:
@@ -305,6 +415,10 @@ class KeyRemapper:
         )
         if not self._hook:
             raise ctypes.WinError(ctypes.get_last_error())
+        self._queue = queue.Queue()
+        self._stop_event.clear()
+        self._worker = threading.Thread(target=self._process_queue, daemon=True)
+        self._worker.start()
 
     def _message_loop(self):
         message = MSG()
@@ -334,25 +448,35 @@ class KeyRemapper:
         if self._hook:
             self._user32.UnhookWindowsHookEx(self._hook)
             self._hook = None
+        self._stop_event.set()
+        self._queue.put(None)
+        worker = self._worker
+        if worker and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=2)
+        self._worker = None
+        self._pressed.clear()
 
 
 class KeyRemapGUI:
-    def __init__(self, tk, ttk, messagebox, mappings):
+    def __init__(self, tk, ttk, messagebox, mappings, latency_ms=0):
         self.tk = tk
         self.ttk = ttk
         self.messagebox = messagebox
         self.mappings = dict(mappings)
         self.remapper = None
+        self.events = queue.Queue()
         self.root = tk.Tk()
         self.root.title("KeyRemap")
-        self.root.geometry("560x430")
-        self.root.minsize(520, 380)
+        self.root.geometry("600x500")
+        self.root.minsize(560, 440)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.status_text = tk.StringVar()
         self.source_var = tk.StringVar(value="F10")
-        self.target_var = tk.StringVar(value="2")
+        self.target_var = tk.StringVar(value="é")
+        self.latency_var = tk.StringVar(value=str(latency_ms))
         self._build()
         self._refresh_mappings()
+        self.root.after(100, self._poll_events)
         if is_admin():
             self.status_text.set("Prêt — administrateur actif.")
         else:
@@ -371,27 +495,38 @@ class KeyRemapGUI:
             container, textvariable=self.source_var, values=key_choices()
         )
         self.source_box.grid(row=1, column=0, sticky="ew", pady=(2, 8))
-        self.ttk.Label(container, text="Touche finale").grid(
-            row=2, column=0, sticky="w"
-        )
+        self.ttk.Label(
+            container, text="Touches finales — sépare les touches par des virgules"
+        ).grid(row=2, column=0, sticky="w")
         self.target_box = self.ttk.Combobox(
-            container, textvariable=self.target_var, values=key_choices()
+            container, textvariable=self.target_var, values=["é"] + key_choices()
         )
         self.target_box.grid(row=3, column=0, sticky="ew", pady=(2, 8))
+        self.ttk.Label(container, text="Latence entre chaque touche (ms)").grid(
+            row=4, column=0, sticky="w"
+        )
+        self.latency_box = self.ttk.Spinbox(
+            container,
+            from_=0,
+            to=60000,
+            increment=10,
+            textvariable=self.latency_var,
+        )
+        self.latency_box.grid(row=5, column=0, sticky="ew", pady=(2, 8))
         self.ttk.Button(
             container, text="Ajouter la correspondance", command=self.add_mapping
-        ).grid(row=4, column=0, sticky="ew", pady=(0, 10))
+        ).grid(row=6, column=0, sticky="ew", pady=(0, 10))
         self.mapping_tree = self.ttk.Treeview(
-            container, columns=("source", "target"), show="headings", height=8
+            container, columns=("source", "target"), show="headings", height=7
         )
         self.mapping_tree.heading("source", text="Touche initiale")
-        self.mapping_tree.heading("target", text="Touche finale")
-        self.mapping_tree.column("source", width=220, anchor="center")
-        self.mapping_tree.column("target", width=220, anchor="center")
-        self.mapping_tree.grid(row=5, column=0, sticky="nsew")
-        container.rowconfigure(5, weight=1)
+        self.mapping_tree.heading("target", text="Touches finales")
+        self.mapping_tree.column("source", width=180, anchor="center")
+        self.mapping_tree.column("target", width=330, anchor="center")
+        self.mapping_tree.grid(row=7, column=0, sticky="nsew")
+        container.rowconfigure(7, weight=1)
         buttons = self.ttk.Frame(container)
-        buttons.grid(row=6, column=0, sticky="ew", pady=(10, 4))
+        buttons.grid(row=8, column=0, sticky="ew", pady=(10, 4))
         self.ttk.Button(
             buttons, text="Supprimer", command=self.remove_mapping
         ).pack(side="left")
@@ -405,8 +540,8 @@ class KeyRemapGUI:
             buttons, text="Relancer en administrateur", command=self.relaunch_admin
         ).pack(side="left", padx=(8, 0))
         self.ttk.Label(
-            container, textvariable=self.status_text, wraplength=520
-        ).grid(row=7, column=0, sticky="w", pady=(6, 0))
+            container, textvariable=self.status_text, wraplength=560
+        ).grid(row=9, column=0, sticky="w", pady=(6, 0))
 
     def _refresh_mappings(self):
         children = self.mapping_tree.get_children()
@@ -415,14 +550,26 @@ class KeyRemapGUI:
         for source, target in self.mappings.items():
             self.mapping_tree.insert("", "end", iid=source, values=(source, target))
 
+    def _poll_events(self):
+        try:
+            while True:
+                _, message = self.events.get_nowait()
+                self.status_text.set(message)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_events)
+
     def add_mapping(self):
         try:
             source = normalize_key(self.source_var.get())
-            target = normalize_key(self.target_var.get())
+            target = normalize_target_sequence(self.target_var.get())
             if source == target:
-                raise ValueError("Choisis deux touches différentes.")
+                raise ValueError("Choisis une touche initiale différente de la séquence finale.")
         except ValueError as exc:
-            self.messagebox.showerror("Correspondance invalide", str(exc))
+            self.messagebox.showerror(
+                "Correspondance invalide",
+                f"{exc}\n\nExemples de touches finales : é, 2, U+00E9, é, ENTER.",
+            )
             return
         self.mappings[source] = target
         self._refresh_mappings()
@@ -444,9 +591,14 @@ class KeyRemapGUI:
             )
             return
         try:
-            remapper = KeyRemapper(self.mappings, on_error=self._on_remap_error)
+            latency_ms = normalize_latency(self.latency_var.get())
+            remapper = KeyRemapper(
+                self.mappings,
+                latency_ms=latency_ms,
+                on_error=self._on_remap_error,
+            )
             remapper.install()
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             self.messagebox.showerror(
                 "Impossible de démarrer",
                 f"{exc}\n\nEssaie « Relancer en administrateur ».",
@@ -462,7 +614,7 @@ class KeyRemapGUI:
         self.status_text.set("Remappage arrêté.")
 
     def _on_remap_error(self, message):
-        self.status_text.set(message)
+        self.events.put(("error", message))
 
     def relaunch_admin(self):
         if is_admin():
@@ -470,7 +622,12 @@ class KeyRemapGUI:
                 "Administrateur", "Le programme est déjà administrateur."
             )
             return
-        arguments = mapping_arguments(self.mappings)
+        try:
+            latency_ms = normalize_latency(self.latency_var.get())
+        except ValueError as exc:
+            self.messagebox.showerror("Latence invalide", str(exc))
+            return
+        arguments = mapping_arguments(self.mappings, latency_ms)
         self.stop()
         try:
             relaunch_as_admin(arguments)
@@ -487,7 +644,7 @@ class KeyRemapGUI:
         self.root.mainloop()
 
 
-def run_gui(mappings):
+def run_gui(mappings, latency_ms=0):
     if os.name != "nt":
         raise RuntimeError("L’interface graphique nécessite Windows.")
     try:
@@ -497,7 +654,7 @@ def run_gui(mappings):
         raise RuntimeError(
             "Tkinter est requis. Réinstalle Python en cochant l’option tkinter."
         ) from exc
-    app = KeyRemapGUI(tk, ttk, messagebox, mappings)
+    app = KeyRemapGUI(tk, ttk, messagebox, mappings, latency_ms)
     app.run()
 
 
@@ -513,7 +670,13 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="SOURCE=CIBLE",
-        help="Ajoute une correspondance, par exemple F10=2.",
+        help="Ajoute une correspondance, par exemple F10=é ou F10=é,ENTER.",
+    )
+    parser.add_argument(
+        "--latency",
+        default="0",
+        metavar="MS",
+        help="Latence entre chaque touche d’une séquence, de 0 à 60000 ms.",
     )
     parser.add_argument(
         "--cli",
@@ -528,6 +691,7 @@ def main(argv=None):
     args = parser.parse_args(arguments)
     try:
         mappings = load_mappings(args.config, args.specs)
+        latency_ms = normalize_latency(args.latency)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if os.name != "nt":
@@ -540,17 +704,17 @@ def main(argv=None):
         return 0
     try:
         if args.cli:
-            remapper = KeyRemapper(mappings)
+            remapper = KeyRemapper(mappings, latency_ms=latency_ms)
             print(
                 "Remappage actif : "
                 + ", ".join(
                     f"{source} → {target}" for source, target in mappings.items()
                 )
-                + " | Ctrl+C pour arrêter."
+                + f" | Latence : {latency_ms} ms | Ctrl+C pour arrêter."
             )
             remapper.run()
         else:
-            run_gui(mappings)
+            run_gui(mappings, latency_ms)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError) as exc:

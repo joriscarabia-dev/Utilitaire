@@ -2,7 +2,7 @@
 
 Application Windows autonome pour remapper le clavier avec une interface graphique. Elle utilise Python et tkinter, sans dépendance externe.
 
-Exemple : sur un clavier AZERTY, choisir `F10` comme touche initiale et `2` comme touche finale produit `é`.
+Exemple : choisir `F10` comme touche initiale et `é` comme touche finale envoie directement le caractère `é`.
 
 ## Lancer l’application
 
@@ -14,22 +14,25 @@ Exemple : sur un clavier AZERTY, choisir `F10` comme touche initiale et `2` comm
 python keyremap.py
 ```
 
-La fenêtre KeyRemap s’ouvre. Sans autre argument, la correspondance `F10 → 2` est présente.
+La fenêtre KeyRemap s’ouvre. Sans autre argument, la correspondance `F10 → é` est présente.
 
 ## Choisir les touches
 
 1. Dans **Touche initiale**, choisis ou saisis la touche à remapper, par exemple `F10`.
-2. Dans **Touche finale**, choisis la touche à envoyer, par exemple `2` pour obtenir `é` en AZERTY.
-3. Clique sur **Ajouter la correspondance**.
-4. Répète pour ajouter plusieurs correspondances.
-5. Clique sur **Démarrer**. Le statut doit indiquer `Remappage actif.`
-6. Clique sur **Arrêter** pour désactiver le remappage.
+2. Dans **Touches finales**, saisis `é`, `2`, `U+00E9` ou une séquence comme `é, ENTER`.
+3. Règle la **latence entre chaque touche** en millisecondes. Elle est appliquée entre les touches d’une séquence ; `0` désactive le délai.
+4. Clique sur **Ajouter la correspondance**.
+5. Répète pour ajouter plusieurs correspondances.
+6. Clique sur **Démarrer**. Le statut doit indiquer `Remappage actif.`
+7. Clique sur **Arrêter** pour désactiver le remappage.
 
 Sélectionne une ligne et clique sur **Supprimer** pour retirer une correspondance.
 
+Les caractères accentués comme `é` sont envoyés directement. Tu peux aussi utiliser leur code Unicode, par exemple `U+00E9`. Sur un clavier AZERTY, `2` produit également `é`.
+
 ## Droits administrateur
 
-Si le remappage ne fonctionne pas dans une application lancée en administrateur, clique sur **Relancer en administrateur** dans la fenêtre et accepte la demande Windows. Les correspondances sont conservées lors de la relance.
+Si le remappage ne fonctionne pas dans une application lancée en administrateur, clique sur **Relancer en administrateur** dans la fenêtre et accepte la demande Windows. Les correspondances et la latence sont conservées lors de la relance.
 
 Tu peux aussi ouvrir le terminal en administrateur avant de lancer :
 
@@ -43,26 +46,28 @@ Ou demander directement l’élévation :
 python keyremap.py --elevate
 ```
 
-## Correspondances au lancement
+## Correspondances et latence au lancement
+
+Envoyer `é` puis `ENTER` avec 100 ms entre les deux :
+
+```bat
+python keyremap.py --map "F10=é, ENTER" --latency 100
+```
 
 Définir plusieurs correspondances :
 
 ```bat
-python keyremap.py --map F10=2 --map F9=ENTER
+python keyremap.py --map F10=é --map F9=ENTER
 ```
 
-L’exemple avec le nom accentué est aussi accepté :
-
-```bat
-python keyremap.py --map "F10=é(2)"
-```
+L’ancien exemple `F10=é(2)` reste accepté et équivaut à `F10=2`.
 
 Créer `mappings.json` :
 
 ```json
 {
-  "F10": "2",
-  "F9": "ENTER",
+  "F10": "é",
+  "F9": "é, ENTER",
   "F8": "SPACE"
 }
 ```
@@ -70,14 +75,14 @@ Créer `mappings.json` :
 Puis lancer :
 
 ```bat
-python keyremap.py --config mappings.json
+python keyremap.py --config mappings.json --latency 100
 ```
 
 Les options `--map` s’ajoutent au fichier et remplacent une correspondance du même nom.
 
 ## Mode terminal
 
-Pour utiliser l’ancien mode terminal sans interface :
+Pour utiliser le mode terminal sans interface :
 
 ```bat
 python keyremap.py --cli
@@ -92,6 +97,7 @@ Appuyer sur `Ctrl+C` pour arrêter.
 - `ENTER`, `ESC`, `TAB`, `SPACE`, `BACKSPACE`, `DELETE`, `INSERT`.
 - `HOME`, `END`, `PAGEUP`, `PAGEDOWN`, `UP`, `DOWN`, `LEFT`, `RIGHT`.
 - `LSHIFT`, `RSHIFT`, `LCTRL`, `RCTRL`, `LALT`, `RALT`, `LWIN`, `RWIN`.
+- Caractères Unicode comme `é`, ou codes `U+00E9`.
 - Les noms commençant par `VK_` sont acceptés, par exemple `VK_F10`.
 
 ## Tests
@@ -100,4 +106,4 @@ Appuyer sur `Ctrl+C` pour arrêter.
 python -m unittest -v
 ```
 
-Les tests de configuration fonctionnent sur tous les systèmes. L’interface et le hook clavier doivent être testés sous Windows.
+Les tests de configuration fonctionnent sur tous les systèmes. L’interface, les caractères Unicode et le hook clavier doivent être testés sous Windows.
